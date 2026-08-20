@@ -460,3 +460,21 @@ func newFakeExecutor(status string, statusUpdate chan chan string) *FakeExecutor
 	self.statusUpdate = statusUpdate
 	return self
 }
+
+func TestAdjustRootRejectsMissingDirectoryWithoutPanic(t *testing.T) {
+	fixture := newServerFixture()
+	request, err := http.NewRequest(http.MethodPost, "http://localhost:8080/watch?root="+url.QueryEscape(nonexistentRoot), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+
+	fixture.server.Watch(response, request)
+
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("expected status %d, got %d", http.StatusNotFound, response.Code)
+	}
+	if !strings.Contains(response.Body.String(), "Directory does not exist") {
+		t.Fatalf("expected a missing-directory error, got %q", response.Body.String())
+	}
+}
