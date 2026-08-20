@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/smartystreets/goconvey/web/server/contract"
@@ -19,18 +20,27 @@ type HTTPServer struct {
 	currentRoot string
 	longpoll    chan chan string
 	paused      bool
+	stateMu     sync.RWMutex
 }
 
 func (self *HTTPServer) ReceiveUpdate(root string, update *contract.CompleteOutput) {
+	self.stateMu.Lock()
+	defer self.stateMu.Unlock()
 	self.currentRoot = root
 	self.latest = update
 }
 
 func (self *HTTPServer) Watch(response http.ResponseWriter, request *http.Request) {
-	if request.Method == "POST" {
+	switch request.Method {
+	case http.MethodPost:
 		self.adjustRoot(response, request)
-	} else if request.Method == "GET" {
-		response.Write([]byte(self.currentRoot))
+	case http.MethodGet:
+		self.stateMu.RLock()
+		root := self.currentRoot
+		self.stateMu.RUnlock()
+		_, _ = response.Write([]byte(root))
+	default:
+		response.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
@@ -39,9 +49,13 @@ func (self *HTTPServer) adjustRoot(response http.ResponseWriter, request *http.R
 	if newRoot == "" {
 		return
 	}
-	info, err := os.Stat(newRoot) // TODO: how to unit test?
-	if !info.IsDir() || err != nil {
-		http.Error(response, err.Error(), http.StatusNotFound)
+	info, err := os.Stat(newRoot)
+	if err != nil {
+		http.Error(response, fmt.Sprintf("Directory does not exist: '%s'", newRoot), http.StatusNotFound)
+		return
+	}
+	if !info.IsDir() {
+		http.Error(response, fmt.Sprintf("Path is not a directory: '%s'", newRoot), http.StatusNotFound)
 		return
 	}
 
@@ -122,11 +136,21 @@ func (self *HTTPServer) Results(response http.ResponseWriter, request *http.Requ
 	response.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	response.Header().Set("Pragma", "no-cache")
 	response.Header().Set("Expires", "0")
+	self.stateMu.RLock()
+	var latest *contract.CompleteOutput
 	if self.latest != nil {
-		self.latest.Paused = self.paused
+		latestCopy := *self.latest
+		latestCopy.Paused = self.paused
+		latest = &latestCopy
 	}
-	stuff, _ := json.Marshal(self.latest)
-	response.Write(stuff)
+	self.stateMu.RUnlock()
+
+	stuff, err := json.Marshal(latest)
+	if err != nil {
+		http.Error(response, "Unable to encode the latest results", http.StatusInternalServerError)
+		return
+	}
+	_, _ = response.Write(stuff)
 }
 
 func (self *HTTPServer) Execute(response http.ResponseWriter, request *http.Request) {
@@ -138,15 +162,17 @@ func (self *HTTPServer) execute() {
 }
 
 func (self *HTTPServer) TogglePause(response http.ResponseWriter, request *http.Request) {
+	self.stateMu.Lock()
 	instruction := messaging.WatcherPause
 	if self.paused {
 		instruction = messaging.WatcherResume
 	}
+	self.paused = !self.paused
+	paused := self.paused
+	self.stateMu.Unlock()
 
 	self.watcher <- messaging.WatcherCommand{Instruction: instruction}
-	self.paused = !self.paused
-
-	fmt.Fprint(response, self.paused) // we could write out whatever helps keep the UI honest...
+	_, _ = fmt.Fprint(response, paused)
 }
 
 func NewHTTPServer(
