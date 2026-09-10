@@ -18,9 +18,17 @@ func (self *tlogReporter) BeginStory(story *StoryReport) {
 		self.test = nil
 		return
 	}
-	if logger, ok := story.Test.(testLogger); ok {
-		self.test = logger
+	logger, ok := story.Test.(testLogger)
+	if !ok {
+		// The nil assignment is the point of this branch. A reporter instance is
+		// reused across stories, so leaving self.test untouched here kept the
+		// previous story's *testing.T installed: output for the current story was
+		// attributed to a test that had already returned, and Logf on a finished
+		// *testing.T panics with "Log in goroutine after Test has completed".
+		self.test = nil
+		return
 	}
+	self.test = logger
 }
 
 func (self *tlogReporter) Enter(scope *ScopeReport) {
@@ -71,7 +79,13 @@ func (self *tlogReporter) Write(content []byte) (written int, err error) {
 	if len(trimmed) == 0 {
 		return len(content), nil
 	}
-	for _, line := range strings.Split(string(trimmed), "\n") {
+	// Split on "\n" after stripping "\r", so a Windows-authored writer that emits
+	// CRLF does not leave a trailing carriage return on every logged line. Those
+	// bare CRs are invisible in a terminal but corrupt captured `go test` output
+	// and any log scraper reading it.
+	normalized := strings.ReplaceAll(string(trimmed), "\r\n", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		line = strings.TrimRight(line, "\r")
 		if strings.TrimSpace(line) == "" {
 			continue
 		}

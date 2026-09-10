@@ -255,6 +255,108 @@ func TestHTTPServer(t *testing.T) {
 			})
 		})
 
+		Convey("Given the cross-site request forgery defense on state-changing endpoints", func() {
+			// Each case below is a request a hostile page could actually issue.
+			// The endpoints used to accept all of them, which let any site the
+			// developer visited point the watcher at a directory of its choosing
+			// and then run `go test` there. See RequireLocalAndToken.
+
+			Convey("A request carrying no token is refused", func() {
+				request, _ := http.NewRequest("POST", "http://localhost:8080/execute", nil)
+				response := httptest.NewRecorder()
+
+				fixture.server.Execute(response, request)
+
+				So(response.Code, ShouldEqual, http.StatusForbidden)
+			})
+
+			Convey("A request carrying the wrong token is refused", func() {
+				request, _ := http.NewRequest("POST", "http://localhost:8080/execute", nil)
+				request.Header.Set(csrfTokenHeader, "not-the-token")
+				response := httptest.NewRecorder()
+
+				fixture.server.Execute(response, request)
+
+				So(response.Code, ShouldEqual, http.StatusForbidden)
+			})
+
+			Convey("A GET is refused even when it carries a valid token", func() {
+				// This is the shape that matters most: a <img src> or a plain
+				// top-level navigation can only ever produce a GET.
+				request, _ := http.NewRequest("GET", "http://localhost:8080/execute", nil)
+				fixture.authorize(request)
+				response := httptest.NewRecorder()
+
+				fixture.server.Execute(response, request)
+
+				So(response.Code, ShouldEqual, http.StatusMethodNotAllowed)
+				So(response.Header().Get("Allow"), ShouldEqual, "POST")
+			})
+
+			Convey("A request from a foreign origin is refused even with a valid token", func() {
+				request, _ := http.NewRequest("POST", "http://localhost:8080/execute", nil)
+				fixture.authorize(request)
+				request.Header.Set("Origin", "http://evil.example.com")
+				response := httptest.NewRecorder()
+
+				fixture.server.Execute(response, request)
+
+				So(response.Code, ShouldEqual, http.StatusForbidden)
+			})
+
+			Convey("A request from a non-loopback client is refused even with a valid token", func() {
+				request, _ := http.NewRequest("POST", "http://localhost:8080/execute", nil)
+				fixture.authorize(request)
+				request.RemoteAddr = "203.0.113.7:54321"
+				response := httptest.NewRecorder()
+
+				fixture.server.Execute(response, request)
+
+				So(response.Code, ShouldEqual, http.StatusForbidden)
+			})
+
+			Convey("The token is served to same-origin loopback clients", func() {
+				request, _ := http.NewRequest("GET", "http://localhost:8080/csrf-token", nil)
+				response := httptest.NewRecorder()
+
+				fixture.server.ServeCSRFToken(response, request)
+
+				So(response.Code, ShouldEqual, http.StatusOK)
+				So(response.Body.String(), ShouldEqual, fixture.server.CSRFToken())
+				So(response.Header().Get("Cache-Control"), ShouldEqual, "no-store")
+			})
+
+			Convey("The token is not served to a foreign origin", func() {
+				request, _ := http.NewRequest("GET", "http://localhost:8080/csrf-token", nil)
+				request.Header.Set("Origin", "http://evil.example.com")
+				response := httptest.NewRecorder()
+
+				fixture.server.ServeCSRFToken(response, request)
+
+				So(response.Code, ShouldEqual, http.StatusForbidden)
+			})
+
+			Convey("Each server process gets a distinct token", func() {
+				// A token shared across processes, or derived from anything
+				// predictable, would be guessable by the attacker described
+				// above and the whole defense would be decorative.
+				other := newServerFixture()
+				So(fixture.server.CSRFToken(), ShouldNotEqual, other.server.CSRFToken())
+				So(len(fixture.server.CSRFToken()), ShouldBeGreaterThanOrEqualTo, 32)
+			})
+		})
+
+		Convey("Given a watch root that does not exist", func() {
+			// Regression test: adjustRoot used to evaluate !info.IsDir() before
+			// checking the error from os.Stat, and Stat returns a nil FileInfo on
+			// failure, so this request panicked and took the server down.
+			Convey("The server reports it without panicking", func() {
+				var status int
+				So(func() { status, _ = fixture.AdjustRootWatch(nonexistentRoot) }, ShouldNotPanic)
+				So(status, ShouldEqual, http.StatusNotFound)
+			})
+		})
+
 		SkipConvey("When the pause setting is toggled via the server", func() {
 			paused := fixture.TogglePause()
 
@@ -319,8 +421,23 @@ func (self *ServerFixture) QueryRootWatch(newclient bool) (string, int) {
 	return strings.TrimSpace(response.Body.String()), response.Code
 }
 
+// authorize stamps a request with this fixture's CSRF token, standing in for the
+// bundled web client, which fetches the token from /csrf-token at startup and
+// echoes it back on every state-changing call.
+//
+// The state-changing fixture helpers below call this so they continue to model a
+// legitimate local client. The guard itself is exercised directly by the
+// "cross-site request forgery defense" block in TestHTTPServer, which asserts
+// that requests missing the token, carrying the wrong token, using a method
+// other than POST, or arriving from a foreign origin are all refused.
+func (self *ServerFixture) authorize(request *http.Request) *http.Request {
+	request.Header.Set(csrfTokenHeader, self.server.CSRFToken())
+	return request
+}
+
 func (self *ServerFixture) AdjustRootWatchMalformed() (status int, body string) {
 	request, _ := http.NewRequest("POST", "http://localhost:8080/watch", nil)
+	self.authorize(request)
 	response := httptest.NewRecorder()
 
 	self.server.Watch(response, request)
@@ -332,6 +449,7 @@ func (self *ServerFixture) AdjustRootWatchMalformed() (status int, body string) 
 func (self *ServerFixture) AdjustRootWatch(newRoot string) (status int, body string) {
 	escapedRoot := url.QueryEscape(newRoot)
 	request, _ := http.NewRequest("POST", "http://localhost:8080/watch?root="+escapedRoot, nil)
+	self.authorize(request)
 	response := httptest.NewRecorder()
 
 	self.server.Watch(response, request)
@@ -342,6 +460,7 @@ func (self *ServerFixture) AdjustRootWatch(newRoot string) (status int, body str
 
 func (self *ServerFixture) IgnoreMalformed() (status int, body string) {
 	request, _ := http.NewRequest("POST", "http://localhost:8080/ignore", nil)
+	self.authorize(request)
 	response := httptest.NewRecorder()
 
 	self.server.Ignore(response, request)
@@ -353,6 +472,7 @@ func (self *ServerFixture) IgnoreMalformed() (status int, body string) {
 func (self *ServerFixture) Ignore(folder string) (status int, body string) {
 	escapedFolder := url.QueryEscape(folder)
 	request, _ := http.NewRequest("POST", "http://localhost:8080/ignore?paths="+escapedFolder, nil)
+	self.authorize(request)
 	response := httptest.NewRecorder()
 
 	self.server.Ignore(response, request)
@@ -363,6 +483,7 @@ func (self *ServerFixture) Ignore(folder string) (status int, body string) {
 
 func (self *ServerFixture) ReinstateMalformed() (status int, body string) {
 	request, _ := http.NewRequest("POST", "http://localhost:8080/reinstate", nil)
+	self.authorize(request)
 	response := httptest.NewRecorder()
 
 	self.server.Reinstate(response, request)
@@ -374,6 +495,7 @@ func (self *ServerFixture) ReinstateMalformed() (status int, body string) {
 func (self *ServerFixture) Reinstate(folder string) (status int, body string) {
 	escapedFolder := url.QueryEscape(folder)
 	request, _ := http.NewRequest("POST", "http://localhost:8080/reinstate?paths="+escapedFolder, nil)
+	self.authorize(request)
 	response := httptest.NewRecorder()
 
 	self.server.Reinstate(response, request)
@@ -402,6 +524,7 @@ func (self *ServerFixture) RequestExecutorStatus() (code int, status string) {
 
 func (self *ServerFixture) ManualExecution() int {
 	request, _ := http.NewRequest("POST", "http://localhost:8080/execute", nil)
+	self.authorize(request)
 	response := httptest.NewRecorder()
 
 	self.server.Execute(response, request)
@@ -412,6 +535,7 @@ func (self *ServerFixture) ManualExecution() int {
 
 func (self *ServerFixture) TogglePause() string {
 	request, _ := http.NewRequest("POST", "http://localhost:8080/pause", nil)
+	self.authorize(request)
 	response := httptest.NewRecorder()
 
 	self.server.TogglePause(response, request)

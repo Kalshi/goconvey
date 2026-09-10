@@ -13,6 +13,11 @@ type (
 		Results(writer http.ResponseWriter, request *http.Request)
 		Execute(writer http.ResponseWriter, request *http.Request)
 		TogglePause(writer http.ResponseWriter, request *http.Request)
+
+		// ServeCSRFToken hands the per-process CSRF token to same-origin
+		// loopback clients. State-changing endpoints require that token, so the
+		// bundled web client fetches it once at startup.
+		ServeCSRFToken(writer http.ResponseWriter, request *http.Request)
 	}
 
 	Executor interface {

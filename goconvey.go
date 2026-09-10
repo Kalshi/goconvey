@@ -77,7 +77,12 @@ func main() {
 		}()
 	}
 
-	done := make(chan os.Signal)
+	// The channel must be buffered. signal.Notify never blocks on a send, so a
+	// signal that arrives while this goroutine is still setting up the watcher
+	// and the HTTP server -- everything between here and the receive below -- is
+	// dropped on the floor when the channel is unbuffered, and the first Ctrl-C
+	// does nothing. `go vet` reports the unbuffered form as a misuse.
+	done := make(chan os.Signal, 1)
 	signal.Notify(done, os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
 
 	working := getWorkDir()
@@ -237,6 +242,11 @@ func serveHTTP(reports string, server contract.Server, listener net.Listener) *h
 	http.HandleFunc("/status", server.Status)
 	http.HandleFunc("/status/poll", server.LongPollStatus)
 	http.HandleFunc("/pause", server.TogglePause)
+
+	// The web client fetches this once at startup and echoes the value back on
+	// every state-changing request. See HTTPServer.RequireLocalAndToken for the
+	// cross-site request forgery chain this closes.
+	http.HandleFunc("/csrf-token", server.ServeCSRFToken)
 
 	http.Handle("/reports/", http.StripPrefix("/reports/", http.FileServer(http.Dir(reports))))
 
