@@ -19,6 +19,7 @@ var convey = {
 	packageStates: {},		// packages manually collapsed or expanded during this page's lifetime
 	uiEffects: true,		// whether visual effects are enabled
 	framesOnSamePath: 0,	// number of consecutive frames on this same watch path
+	csrfToken: "",			// per-process token fetched from /csrf-token at startup and echoed back on every state-changing request
 	layout: {
 		selClass: "sel",	// CSS class when an element is "selected"
 		header: undefined,	// container element of the header area (overall, controls)

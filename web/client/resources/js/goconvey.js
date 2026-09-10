@@ -14,9 +14,49 @@ function init()
 	convey.overall = emptyOverall();
 	loadTheme();
 	$('body').show();
+	fetchCSRFToken();
 	initPoller();
 	wireup();
 	latest();
+}
+
+// fetchCSRFToken retrieves this server process's CSRF token, which every
+// state-changing endpoint now requires. See HTTPServer.RequireLocalAndToken in
+// web/server/api/server.go for the cross-site request forgery chain the token
+// closes: without it, any page the developer happened to visit could point the
+// watcher at a directory it controlled and then trigger `go test` there.
+//
+// The fetch is asynchronous, but it only needs to finish before the first user
+// interaction, not before the rest of startup, so it does not gate wireup().
+function fetchCSRFToken()
+{
+	$.get("/csrf-token")
+		.done(function(token)
+		{
+			convey.csrfToken = $.trim(token);
+		})
+		.fail(function()
+		{
+			// Report the failure rather than letting the buttons fail silently:
+			// without a token the server answers 403 and the UI would otherwise
+			// look unresponsive with no explanation.
+			log("Could not obtain a CSRF token. Test runs, pause, ignore and reinstate will be refused by the server until this page is reloaded.");
+		});
+}
+
+// postToServer issues a state-changing request against a local endpoint,
+// carrying the CSRF token alongside the endpoint's own parameters.
+//
+// Two details matter. The request is POST because the server rejects every
+// other method on these endpoints, which is what stops a bare <img> tag or a
+// top-level navigation from reaching them. The parameters travel in the query
+// string rather than in a request body because the handlers read them from
+// request.URL.Query(); values are passed here unencoded and $.param encodes
+// them exactly once.
+function postToServer(path, params)
+{
+	var query = $.extend({}, params || {}, { csrf: convey.csrfToken });
+	return $.ajax({ url: path + "?" + $.param(query), type: "POST" });
 }
 
 function loadTheme(thmID)
@@ -212,8 +252,12 @@ function wireup()
 	{
 		// Updates the watched directory with the server and makes sure it exists
 		var tb = $(this);
-		var newpath = encodeURIComponent($.trim(tb.val()));
-		$.post('/watch?root='+newpath)
+		// The raw path is handed to postToServer, which encodes it once via
+		// $.param. Calling encodeURIComponent here as well would double-encode
+		// it, so a Windows path such as C:\work would reach the server as
+		// C%3A%5Cwork and Stat would report it missing.
+		var newpath = $.trim(tb.val());
+		postToServer('/watch', { root: newpath })
 			.done(function() { tb.removeClass('error'); })
 			.fail(function() { tb.addClass('error'); });
 		convey.framesOnSamePath = 1;
@@ -225,12 +269,12 @@ function wireup()
 		if (self.hasClass('spin-slowly') || self.hasClass('disabled'))
 			return;
 		log("Test run invoked from web UI");
-		$.get("/execute");
+		postToServer("/execute");
 	});
 
 	$('#play-pause').click(function()
 	{
-		$.get('/pause');
+		postToServer('/pause');
 
 		if ($(this).hasClass(convey.layout.selClass))
 		{
@@ -304,9 +348,9 @@ function wireup()
 		if ($(this).hasClass('disabled'))
 			return;
 		else if ($(this).hasClass('unwatch'))
-			$.get("/ignore", { paths: pkg });
+			postToServer("/ignore", { paths: pkg });
 		else
-			$.get("/reinstate", { paths: pkg });
+			postToServer("/reinstate", { paths: pkg });
 		$(this).toggleClass('watch unwatch fa-eye fa-eye-slash clr-red');
 		return suppress(event);
 	});
